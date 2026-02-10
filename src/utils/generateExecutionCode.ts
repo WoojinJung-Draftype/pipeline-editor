@@ -97,9 +97,16 @@ export function generateRunnableScript(steps: PipelineStep[], taskDescription: s
 
   // Model mapping
   lines.push('const MODEL_MAP = {');
+  lines.push("  // Claude models");
   lines.push("  haiku: 'claude-haiku-4-5-20251001',");
   lines.push("  sonnet: 'claude-sonnet-4-5-20250929',");
   lines.push("  opus: 'claude-opus-4-6',");
+  lines.push("  // GPT models");
+  lines.push("  'gpt-4o-mini': 'gpt-4o-mini',");
+  lines.push("  'gpt-4o': 'gpt-4o',");
+  lines.push("  'gpt-4.1-nano': 'gpt-4.1-nano',");
+  lines.push("  'gpt-4.1-mini': 'gpt-4.1-mini',");
+  lines.push("  'gpt-4.1': 'gpt-4.1',");
   lines.push('};');
   lines.push('');
 
@@ -219,6 +226,47 @@ export function generateMermaidDiagram(steps: PipelineStep[]): string {
       }
       lines.push('  end');
     }
+  }
+
+  return lines.join('\n');
+}
+
+export function generateStepPrompt(
+  step: PipelineStep,
+  stepIndex: number,
+  previousOutputs: string[],
+  feedback?: string,
+  taskDescription?: string,
+): string {
+  const lines: string[] = [];
+
+  if (taskDescription) {
+    lines.push(`## 작업: ${taskDescription}`);
+    lines.push('');
+  }
+
+  lines.push(`## ${stepIndex + 1}단계 실행${step.parallel ? ' (병렬)' : ''}`);
+  lines.push('');
+
+  if (previousOutputs.length > 0) {
+    lines.push('### 이전 단계 결과');
+    lines.push('');
+    previousOutputs.forEach((output, idx) => {
+      lines.push(`--- 결과 ${idx + 1} ---`);
+      lines.push(output);
+      lines.push('');
+    });
+  }
+
+  if (feedback) {
+    lines.push('### 사용자 피드백');
+    lines.push(feedback);
+    lines.push('');
+  }
+
+  lines.push('### 에이전트 지시');
+  for (const agent of step.agents) {
+    lines.push(`- **${agent.type}** (${agent.model}): ${agent.prompt || '작업 수행'}`);
   }
 
   return lines.join('\n');

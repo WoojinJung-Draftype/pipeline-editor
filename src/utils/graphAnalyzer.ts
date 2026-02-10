@@ -1,5 +1,6 @@
 import type { Node, Edge } from '@xyflow/react';
 import type { AgentNodeData, PipelineStep } from '../types';
+export type { Edge } from '@xyflow/react';
 
 export function analyzeGraph(nodes: Node[], edges: Edge[]): PipelineStep[] {
   if (nodes.length === 0) return [];
@@ -30,6 +31,7 @@ export function analyzeGraph(nodes: Node[], edges: Edge[]): PipelineStep[] {
       const data = node.data as unknown as AgentNodeData;
       visited.add(node.id);
       return {
+        nodeId: node.id,
         type: data.agentType,
         model: data.model,
         prompt: data.prompt || '',
@@ -66,6 +68,7 @@ export function analyzeGraph(nodes: Node[], edges: Edge[]): PipelineStep[] {
       agents: unvisited.map((node) => {
         const data = node.data as unknown as AgentNodeData;
         return {
+          nodeId: node.id,
           type: data.agentType,
           model: data.model,
           prompt: data.prompt || '',
@@ -75,6 +78,33 @@ export function analyzeGraph(nodes: Node[], edges: Edge[]): PipelineStep[] {
   }
 
   return steps;
+}
+
+export function shouldAutoSkipStep(
+  stepIndex: number,
+  steps: PipelineStep[],
+  edges: Edge[]
+): boolean {
+  if (stepIndex >= steps.length - 1) return false;
+
+  const currentStep = steps[stepIndex];
+  const nextStep = steps[stepIndex + 1];
+
+  const currentNodeIds = new Set(currentStep.agents.map((a) => a.nodeId).filter(Boolean));
+  const nextNodeIds = new Set(nextStep.agents.map((a) => a.nodeId).filter(Boolean));
+
+  // Find edges from current step nodes to next step nodes
+  const connectingEdges = edges.filter(
+    (e) => currentNodeIds.has(e.source) && nextNodeIds.has(e.target)
+  );
+
+  // If no connecting edges, don't auto-skip (will pause by default)
+  if (connectingEdges.length === 0) return false;
+
+  // Auto-skip only if ALL connecting edges have skipBreakpoint: true
+  return connectingEdges.every(
+    (e) => (e.data as { skipBreakpoint?: boolean })?.skipBreakpoint === true
+  );
 }
 
 export function extractEdgeContexts(edges: Edge[]): Map<string, string> {

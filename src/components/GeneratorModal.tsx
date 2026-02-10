@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import { generatePipeline, type AnalysisResult } from '../utils/pipelineGenerator';
 import { generatePipelineWithLLM } from '../utils/llmGenerator';
 import useFlowStore from '../store/useFlowStore';
@@ -64,7 +64,43 @@ export default function GeneratorModal({ open, onClose }: GeneratorModalProps) {
   const [jsonInput, setJsonInput] = useState('');
   const [ccDescription, setCcDescription] = useState('');
   const [ccCopied, setCcCopied] = useState(false);
+  const [genMode, setGenMode] = useState<'minimal' | 'comprehensive'>('comprehensive');
   const loadPreset = useFlowStore((s) => s.loadPreset);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef2 = useRef<HTMLInputElement>(null);
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const content = event.target?.result as string;
+      setCcDescription(content);
+      setCcCopied(false);
+      setGenerated(false);
+      setError(null);
+    };
+    reader.readAsText(file);
+
+    // 같은 파일 재업로드 가능하도록 초기화
+    e.target.value = '';
+  };
+
+  const handleFileUploadDesc = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const content = event.target?.result as string;
+      setDescription(content);
+      setGenerated(false);
+      setAnalysis(null);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
 
   if (!open) return null;
 
@@ -228,9 +264,55 @@ export default function GeneratorModal({ open, onClose }: GeneratorModalProps) {
             <>
               {/* 작업 설명 입력 */}
               <div>
-                <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
-                  작업 설명 (텍스트 / MD)
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                    작업 설명 (텍스트 / MD)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".md,.txt,.markdown"
+                      onChange={handleFileUpload}
+                      className="hidden"
+                    />
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex items-center gap-1 px-2 py-1 rounded text-[10px] text-slate-400 hover:text-slate-200 bg-slate-700/50 hover:bg-slate-700 border border-slate-600/50 transition-colors"
+                    >
+                      <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                      </svg>
+                      MD 파일 업로드
+                    </button>
+                  </div>
+                </div>
+                {/* 생성 범위 모드 */}
+                <div className="flex items-center gap-2 mb-2">
+                  <span className="text-[10px] text-slate-500">생성 범위:</span>
+                  <div className="flex items-center border border-slate-700 rounded-md overflow-hidden">
+                    {([
+                      ['minimal', '간결', '최소 에이전트로 핵심만'],
+                      ['comprehensive', '포괄', '전체 워크플로우 (탐색→분석→실행→검증)'],
+                    ] as const).map(([m, label, desc]) => (
+                      <button
+                        key={m}
+                        onClick={() => setGenMode(m)}
+                        className={`px-2.5 py-1 text-[10px] font-medium transition-colors ${
+                          genMode === m
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'text-slate-500 hover:text-slate-400'
+                        }`}
+                        title={desc}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[9px] text-slate-600">
+                    {genMode === 'comprehensive' ? '탐색→분석→실행→검증 포함' : '최소 에이전트'}
+                  </span>
+                </div>
                 <textarea
                   value={ccDescription}
                   onChange={(e) => { setCcDescription(e.target.value); setCcCopied(false); }}
@@ -249,7 +331,7 @@ export default function GeneratorModal({ open, onClose }: GeneratorModalProps) {
                     const res = await fetch('/api/generate-pipeline', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ description: ccDescription }),
+                      body: JSON.stringify({ description: ccDescription, mode: genMode }),
                     });
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.error || '생성 실패');
@@ -312,9 +394,29 @@ export default function GeneratorModal({ open, onClose }: GeneratorModalProps) {
           {mode !== 'claude-code' && (
             <>
               <div>
-                <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
-                  프로젝트 / 작업 설명
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                    프로젝트 / 작업 설명
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={fileInputRef2}
+                      type="file"
+                      accept=".md,.txt,.markdown"
+                      onChange={handleFileUploadDesc}
+                      className="hidden"
+                    />
+                    <button
+                      onClick={() => fileInputRef2.current?.click()}
+                      className="flex items-center gap-1 px-2 py-1 rounded text-[10px] text-slate-400 hover:text-slate-200 bg-slate-700/50 hover:bg-slate-700 border border-slate-600/50 transition-colors"
+                    >
+                      <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                      </svg>
+                      MD 파일 업로드
+                    </button>
+                  </div>
+                </div>
                 <textarea
                   value={description}
                   onChange={(e) => { setDescription(e.target.value); setGenerated(false); setAnalysis(null); }}

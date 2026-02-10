@@ -2,10 +2,11 @@ import useFlowStore from '../store/useFlowStore';
 import { AGENT_DEFINITIONS, MODEL_BADGES } from '../constants/agents';
 import type { AgentNodeData, ModelTier } from '../types';
 
-const MODEL_OPTIONS: ModelTier[] = ['haiku', 'sonnet', 'opus'];
+const CLAUDE_MODELS: ModelTier[] = ['haiku', 'sonnet', 'opus'];
+const GPT_MODELS: ModelTier[] = ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-nano', 'gpt-4.1-mini', 'gpt-4.1'];
 
 export default function NodeSettingsPanel() {
-  const { nodes, edges, selectedNodeId, selectedEdgeId, updateNodeData, updateEdgeLabel, deleteNode, setSelectedNode, setSelectedEdge } = useFlowStore();
+  const { nodes, edges, selectedNodeId, selectedEdgeId, updateNodeData, updateEdgeLabel, deleteNode, setSelectedNode, setSelectedEdge, toggleEdgeBreakpoint } = useFlowStore();
   const selectedNode = nodes.find((n) => n.id === selectedNodeId);
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId);
 
@@ -83,6 +84,50 @@ export default function NodeSettingsPanel() {
               ))}
             </div>
           </div>
+
+          {/* Breakpoint toggle */}
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
+              실행 동작
+            </label>
+            <div className="space-y-1.5">
+              {[
+                { value: false, label: '일시정지 (기본)', desc: '이전 단계 완료 후 결과 확인 대기' },
+                { value: true, label: '자동 진행', desc: '이전 단계 완료 후 바로 다음 단계 실행' },
+              ].map((option) => {
+                const isActive = ((selectedEdge.data as { skipBreakpoint?: boolean })?.skipBreakpoint ?? false) === option.value;
+                return (
+                  <button
+                    key={String(option.value)}
+                    onClick={() => toggleEdgeBreakpoint(selectedEdge.id)}
+                    className={`w-full text-left px-3 py-2 rounded-md border transition-colors ${
+                      isActive
+                        ? option.value
+                          ? 'bg-green-500/10 border-green-500/30 text-green-300'
+                          : 'bg-slate-600/20 border-slate-500/30 text-slate-300'
+                        : 'bg-transparent border-slate-700 text-slate-500 hover:text-slate-400 hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <div className={`w-3 h-3 rounded-full border-2 flex items-center justify-center ${
+                        isActive
+                          ? option.value ? 'border-green-400' : 'border-slate-400'
+                          : 'border-slate-600'
+                      }`}>
+                        {isActive && (
+                          <div className={`w-1.5 h-1.5 rounded-full ${
+                            option.value ? 'bg-green-400' : 'bg-slate-400'
+                          }`} />
+                        )}
+                      </div>
+                      <span className="text-xs font-medium">{option.label}</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 mt-0.5 pl-5">{option.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -133,25 +178,53 @@ export default function NodeSettingsPanel() {
           <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
             Model
           </label>
-          <div className="flex gap-1.5">
-            {MODEL_OPTIONS.map((model) => {
-              const badge = MODEL_BADGES[model];
-              const isActive = data.model === model;
-              return (
-                <button
-                  key={model}
-                  onClick={() => updateNodeData(selectedNode.id, { model })}
-                  className="flex-1 py-1.5 px-2 rounded-md text-xs font-medium transition-all border"
-                  style={{
-                    background: isActive ? badge.bg : 'transparent',
-                    color: isActive ? badge.text : '#94a3b8',
-                    borderColor: isActive ? badge.text + '40' : '#475569',
-                  }}
-                >
-                  {badge.label}
-                </button>
-              );
-            })}
+          {/* Claude models */}
+          <div className="mb-1.5">
+            <span className="text-[10px] text-slate-500 font-medium">Claude</span>
+            <div className="flex gap-1 mt-1">
+              {CLAUDE_MODELS.map((model) => {
+                const badge = MODEL_BADGES[model];
+                const isActive = data.model === model;
+                return (
+                  <button
+                    key={model}
+                    onClick={() => updateNodeData(selectedNode.id, { model })}
+                    className="flex-1 py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-all border"
+                    style={{
+                      background: isActive ? badge.bg : 'transparent',
+                      color: isActive ? badge.text : '#94a3b8',
+                      borderColor: isActive ? badge.text + '40' : '#475569',
+                    }}
+                  >
+                    {badge.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {/* GPT models */}
+          <div>
+            <span className="text-[10px] text-slate-500 font-medium">GPT</span>
+            <div className="flex gap-1 mt-1">
+              {GPT_MODELS.map((model) => {
+                const badge = MODEL_BADGES[model];
+                const isActive = data.model === model;
+                return (
+                  <button
+                    key={model}
+                    onClick={() => updateNodeData(selectedNode.id, { model })}
+                    className="flex-1 py-1 px-1 rounded-md text-[10px] font-medium transition-all border"
+                    style={{
+                      background: isActive ? badge.bg : 'transparent',
+                      color: isActive ? badge.text : '#94a3b8',
+                      borderColor: isActive ? badge.text + '40' : '#475569',
+                    }}
+                  >
+                    {badge.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 

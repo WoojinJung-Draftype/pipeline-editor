@@ -3,8 +3,8 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import type { IncomingMessage, ServerResponse } from 'http'
 import { spawn, execSync } from 'child_process'
-import { existsSync, statSync, writeFileSync, unlinkSync, realpathSync } from 'fs'
-import { tmpdir } from 'os'
+import { existsSync, statSync, writeFileSync, unlinkSync, realpathSync, readFileSync } from 'fs'
+import { tmpdir, homedir } from 'os'
 import { join } from 'path'
 
 // claude CLI 경로 찾기 + 실제 스크립트 경로 resolve (node-pty용)
@@ -26,6 +26,18 @@ try {
 import type { Server } from 'http'
 import type { Duplex } from 'stream'
 import { WebSocketServer, type WebSocket } from 'ws'
+
+// PTY session persistence for reconnection across page refresh
+interface PtySession {
+  pty: ReturnType<typeof import('node-pty').spawn>
+  buffer: string
+  killTimer: ReturnType<typeof setTimeout> | null
+  projectDir: string
+  exitCode: number | null
+  activeWs: WebSocket | null
+}
+const ptySessions = new Map<string, PtySession>()
+const RECONNECT_GRACE_MS = 60_000 // 60 seconds
 
 const AVAILABLE_AGENTS = [
   'explore (haiku): 빠른 코드베이스 탐색',
@@ -62,13 +74,14 @@ const AVAILABLE_AGENTS = [
   'scientist-high (opus): 복잡한 연구/ML',
 ].join('\n- ')
 
-function runClaudeCLI(prompt: string, cwd?: string): Promise<string> {
+function runClaudeCLI(prompt: string, opts?: { cwd?: string; systemPrompt?: string }): Promise<string> {
   return new Promise((resolve, reject) => {
     const tmpFile = join(tmpdir(), `claude-prompt-${Date.now()}.txt`)
     writeFileSync(tmpFile, prompt, 'utf-8')
 
-    const child = spawn('sh', ['-c', `cat "${tmpFile}" | claude -p`], {
-      cwd: cwd || process.cwd(),
+    const sysFlag = opts?.systemPrompt ? ` --system-prompt "${opts.systemPrompt.replace(/"/g, '\\"')}"` : ''
+    const child = spawn('sh', ['-c', `cat "${tmpFile}" | claude -p --no-session-persistence${sysFlag}`], {
+      cwd: opts?.cwd || tmpdir(),
       timeout: 120000,
       env: { ...process.env, LANG: 'en_US.UTF-8' },
     })
@@ -114,20 +127,62 @@ function pipelineGeneratorPlugin() {
       })
 
       wss.on('connection', (ws: WebSocket) => {
-        let ptyProcess: ReturnType<typeof import('node-pty').spawn> | null = null
+        let currentSessionId: string | null = null
 
         ws.on('message', async (raw: Buffer) => {
           try {
             const msg = JSON.parse(raw.toString()) as {
-              type: 'start' | 'input' | 'resize'
+              type: 'start' | 'start-step' | 'input' | 'resize' | 'reconnect'
+              sessionId?: string
               projectDir?: string
               prompt?: string
+              permissionMode?: 'manual' | 'safe-auto' | 'full-auto'
               data?: string
               cols?: number
               rows?: number
+              stepIndex?: number
             }
 
+            // === RECONNECT to existing PTY session ===
+            if (msg.type === 'reconnect') {
+              const sessionId = msg.sessionId
+              if (!sessionId) {
+                ws.send(JSON.stringify({ type: 'reconnect-failed', reason: 'no-session-id' }))
+                return
+              }
+              const session = ptySessions.get(sessionId)
+              if (!session) {
+                ws.send(JSON.stringify({ type: 'reconnect-failed', reason: 'no-session' }))
+                return
+              }
+              // Cancel kill timer
+              if (session.killTimer) {
+                clearTimeout(session.killTimer)
+                session.killTimer = null
+              }
+              currentSessionId = sessionId
+              session.activeWs = ws
+              // Send buffered output
+              if (session.buffer) {
+                ws.send(JSON.stringify({ type: 'output', data: session.buffer }))
+              }
+              // If already exited, send exit and clean up
+              if (session.exitCode !== null) {
+                ws.send(JSON.stringify({ type: 'exit', code: session.exitCode, signal: 0 }))
+                ptySessions.delete(sessionId)
+                return
+              }
+              ws.send(JSON.stringify({ type: 'reconnected', sessionId }))
+              // Resize to match new client
+              if (msg.cols && msg.rows && session.pty) {
+                try { session.pty.resize(msg.cols, msg.rows) } catch {}
+              }
+              return
+            }
+
+            // === START new session ===
             if (msg.type === 'start') {
+              const sessionId = msg.sessionId || `session_${Date.now()}`
               const nodePty = await import('node-pty-prebuilt-multiarch')
 
               if (!msg.projectDir || !existsSync(msg.projectDir)) {
@@ -135,11 +190,25 @@ function pipelineGeneratorPlugin() {
                 return
               }
 
-              const args = msg.prompt ? [msg.prompt] : []
-              // claude는 node.js 스크립트이므로 node로 직접 실행 (posix_spawnp 회피)
+              // Kill existing session for this ID if any
+              const existing = ptySessions.get(sessionId)
+              if (existing) {
+                if (existing.killTimer) clearTimeout(existing.killTimer)
+                try { existing.pty.kill() } catch {}
+                ptySessions.delete(sessionId)
+              }
+
+              const permArgs: string[] = []
+              if (msg.permissionMode === 'safe-auto') {
+                permArgs.push('--allowedTools', 'Read,Glob,Grep,WebSearch,WebFetch,Task')
+              } else if (msg.permissionMode === 'full-auto') {
+                permArgs.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Bash')
+              }
+
+              const args = [...permArgs]
               const spawnCmd = CLAUDE_SCRIPT.endsWith('.js') ? process.execPath : CLAUDE_PATH
               const spawnArgs = CLAUDE_SCRIPT.endsWith('.js') ? [CLAUDE_SCRIPT, ...args] : args
-              ptyProcess = nodePty.spawn(spawnCmd, spawnArgs, {
+              const ptyProcess = nodePty.spawn(spawnCmd, spawnArgs, {
                 name: 'xterm-256color',
                 cwd: msg.projectDir,
                 env: { ...process.env, LANG: 'en_US.UTF-8' } as Record<string, string>,
@@ -147,21 +216,125 @@ function pipelineGeneratorPlugin() {
                 rows: msg.rows || 30,
               })
 
+              const session: PtySession = {
+                pty: ptyProcess,
+                buffer: '',
+                killTimer: null,
+                projectDir: msg.projectDir,
+                exitCode: null,
+                activeWs: ws,
+              }
+              ptySessions.set(sessionId, session)
+              currentSessionId = sessionId
+
+              // Route PTY output through session (supports reconnection)
+              let promptSent = false
+              let outputDetectBuf = ''
               ptyProcess.onData((data: string) => {
-                ws.send(JSON.stringify({ type: 'output', data }))
+                session.buffer += data
+                if (session.buffer.length > 200_000) {
+                  session.buffer = session.buffer.slice(-200_000)
+                }
+                if (session.activeWs?.readyState === 1) {
+                  session.activeWs.send(JSON.stringify({ type: 'output', data }))
+                }
+                // claude가 준비되면 프롬프트를 stdin으로 전달
+                if (!promptSent && msg.prompt) {
+                  outputDetectBuf += data
+                  if (outputDetectBuf.includes('❯') || outputDetectBuf.includes('>') || outputDetectBuf.length > 2000) {
+                    promptSent = true
+                    setTimeout(async () => {
+                      if (!session.pty || session.exitCode !== null) return
+                      const prompt = msg.prompt!
+                      const CHUNK_SIZE = 256
+                      for (let i = 0; i < prompt.length; i += CHUNK_SIZE) {
+                        session.pty.write(prompt.slice(i, i + CHUNK_SIZE))
+                        await new Promise(r => setTimeout(r, 50))
+                      }
+                      session.pty.write('\r')
+                    }, 1500)
+                  }
+                }
               })
 
               ptyProcess.onExit(({ exitCode, signal }: { exitCode: number; signal: number }) => {
-                ws.send(JSON.stringify({ type: 'exit', code: exitCode, signal }))
+                session.exitCode = exitCode
+                if (session.activeWs?.readyState === 1) {
+                  session.activeWs.send(JSON.stringify({ type: 'exit', code: exitCode, signal }))
+                }
+                // Keep session for reconnection grace period, then clean up
+                session.killTimer = setTimeout(() => {
+                  ptySessions.delete(sessionId)
+                }, RECONNECT_GRACE_MS)
               })
             }
 
-            if (msg.type === 'input' && ptyProcess) {
-              ptyProcess.write(msg.data || '')
+            // === START-STEP (step-by-step execution, no session persistence) ===
+            if (msg.type === 'start-step') {
+              const nodePty = await import('node-pty-prebuilt-multiarch')
+
+              if (!msg.projectDir || !existsSync(msg.projectDir)) {
+                ws.send(JSON.stringify({ type: 'error', data: '유효하지 않은 디렉토리입니다.' }))
+                return
+              }
+
+              // Kill existing session PTY if any
+              if (currentSessionId) {
+                const prev = ptySessions.get(currentSessionId)
+                if (prev) {
+                  if (prev.killTimer) clearTimeout(prev.killTimer)
+                  try { prev.pty.kill() } catch {}
+                  ptySessions.delete(currentSessionId)
+                }
+                currentSessionId = null
+              }
+
+              const tmpFile = join(tmpdir(), `claude-step-${Date.now()}.txt`)
+              writeFileSync(tmpFile, msg.prompt || '', 'utf-8')
+
+              const permArgs: string[] = []
+              if (msg.permissionMode === 'safe-auto') {
+                permArgs.push('--allowedTools', 'Read,Glob,Grep,WebSearch,WebFetch,Task')
+              } else if (msg.permissionMode === 'full-auto') {
+                permArgs.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Bash')
+              }
+
+              const args = ['-p', ...permArgs]
+              const spawnCmd = CLAUDE_SCRIPT.endsWith('.js') ? process.execPath : CLAUDE_PATH
+              const spawnArgs = CLAUDE_SCRIPT.endsWith('.js') ? [CLAUDE_SCRIPT, ...args] : args
+
+              const stepPty = nodePty.spawn('sh', ['-c', `cat "${tmpFile}" | ${spawnCmd} ${spawnArgs.join(' ')}`], {
+                name: 'xterm-256color',
+                cwd: msg.projectDir,
+                env: { ...process.env, LANG: 'en_US.UTF-8' } as Record<string, string>,
+                cols: msg.cols || 120,
+                rows: msg.rows || 30,
+              })
+
+              stepPty.onData((data: string) => {
+                ws.send(JSON.stringify({ type: 'output', data }))
+              })
+
+              stepPty.onExit(({ exitCode }: { exitCode: number }) => {
+                try { unlinkSync(tmpFile) } catch {}
+                ws.send(JSON.stringify({ type: 'step-exit', code: exitCode, stepIndex: msg.stepIndex ?? 0 }))
+              })
             }
 
-            if (msg.type === 'resize' && ptyProcess) {
-              ptyProcess.resize(msg.cols || 120, msg.rows || 30)
+            if (msg.type === 'input') {
+              if (currentSessionId) {
+                const session = ptySessions.get(currentSessionId)
+                if (session?.pty) session.pty.write(msg.data || '')
+              }
+            }
+
+            if (msg.type === 'resize') {
+              if (currentSessionId) {
+                const session = ptySessions.get(currentSessionId)
+                if (session?.pty) {
+                  try { session.pty.resize(msg.cols || 120, msg.rows || 30) } catch {}
+                }
+              }
             }
           } catch (err) {
             ws.send(JSON.stringify({ type: 'error', data: err instanceof Error ? err.message : 'Unknown error' }))
@@ -169,9 +342,18 @@ function pipelineGeneratorPlugin() {
         })
 
         ws.on('close', () => {
-          if (ptyProcess) {
-            ptyProcess.kill()
-            ptyProcess = null
+          if (currentSessionId) {
+            const session = ptySessions.get(currentSessionId)
+            if (session) {
+              session.activeWs = null
+              // Don't kill immediately - allow reconnection within grace period
+              if (session.exitCode === null) {
+                session.killTimer = setTimeout(() => {
+                  try { session.pty.kill() } catch {}
+                  ptySessions.delete(currentSessionId!)
+                }, RECONNECT_GRACE_MS)
+              }
+            }
           }
         })
       })
@@ -296,7 +478,7 @@ function pipelineGeneratorPlugin() {
         req.on('data', (chunk: Buffer) => { body += chunk.toString() })
         req.on('end', async () => {
           try {
-            const { description } = JSON.parse(body) as { description: string }
+            const { description, mode } = JSON.parse(body) as { description: string; mode?: 'minimal' | 'comprehensive' }
 
             const prompt = `당신은 Claude Code 서브에이전트 파이프라인 설계 전문가입니다.
 사용자의 작업 설명을 분석하여 최적의 에이전트 파이프라인을 설계합니다.
@@ -308,30 +490,57 @@ function pipelineGeneratorPlugin() {
 1. 각 에이전트의 prompt는 해당 작업에 맞게 **구체적이고 상세하게** 작성하세요.
 2. 같은 단계(step)의 에이전트들은 병렬로 실행됩니다 - edges에서 동일 소스에서 연결.
 3. 비용 효율: 간단한 작업은 haiku, 복잡한 작업은 opus.
-4. 최소한의 에이전트로 최대 효과.
-5. prompt는 그 에이전트가 정확히 무엇을 해야 하는지 구체적으로.
+4. prompt는 그 에이전트가 정확히 무엇을 해야 하는지 구체적으로.
+${mode === 'comprehensive' ? `5. **포괄적 모드**: 작업에 관련될 수 있는 모든 에이전트를 포함하세요.
+   - 반드시 탐색(explore) → 분석(architect/analyst) → 실행(executor) → 검증(build-fixer/code-reviewer) 단계를 포함
+   - 필요하다면 researcher, security-reviewer, qa-tester, writer 등도 추가
+   - 각 단계에서 병렬 실행 가능한 에이전트는 같은 step에 배치
+   - 최소 4단계 이상의 파이프라인을 설계하세요` : `5. 최소한의 에이전트로 최대 효과.`}
 
-## 응답 형식 (반드시 JSON만 출력, 다른 텍스트 없이)
-{
-  "id": "generated",
-  "name": "파이프라인 이름",
-  "description": "설명",
-  "nodes": [
-    { "agentType": "에이전트ID", "prompt": "구체적 지시" }
-  ],
-  "edges": [[소스인덱스, 타겟인덱스], ...]
-}
+## 응답 형식
+반드시 아래 JSON 형식만 출력하세요. 설명, 마크다운 코드블록, 앞뒤 텍스트 없이 순수 JSON만 출력:
+{"id":"generated","name":"파이프라인 이름","description":"설명","nodes":[{"agentType":"에이전트ID","prompt":"구체적 지시"}],"edges":[[소스인덱스,타겟인덱스]]}
 
 다음 작업에 최적의 에이전트 파이프라인을 설계해주세요:
 
 ${description}`
 
-            const output = await runClaudeCLI(prompt)
+            const output = await runClaudeCLI(prompt, {
+              systemPrompt: 'You are a pipeline design assistant. Output ONLY valid JSON. No explanations, no markdown, no code blocks.',
+            })
 
-            const jsonMatch = output.match(/\{[\s\S]*\}/)
-            if (!jsonMatch) throw new Error('JSON 파싱 실패')
+            // Try multiple JSON extraction strategies
+            let jsonStr: string | null = null
 
-            const pipeline = JSON.parse(jsonMatch[0])
+            // 1. Try markdown code block (```json ... ``` or ``` ... ```)
+            const codeBlockMatch = output.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/)
+            if (codeBlockMatch) {
+              const inner = codeBlockMatch[1].trim()
+              if (inner.startsWith('{')) jsonStr = inner
+            }
+
+            // 2. Try to find balanced JSON object
+            if (!jsonStr) {
+              const firstBrace = output.indexOf('{')
+              if (firstBrace !== -1) {
+                let depth = 0
+                let end = -1
+                for (let i = firstBrace; i < output.length; i++) {
+                  if (output[i] === '{') depth++
+                  else if (output[i] === '}') { depth--; if (depth === 0) { end = i; break } }
+                }
+                if (end !== -1) jsonStr = output.slice(firstBrace, end + 1)
+              }
+            }
+
+            if (!jsonStr) throw new Error('JSON 파싱 실패 - Claude 응답에서 JSON을 찾을 수 없습니다. 응답: ' + output.slice(0, 200))
+
+            let pipeline: any
+            try {
+              pipeline = JSON.parse(jsonStr)
+            } catch (parseErr) {
+              throw new Error('JSON 파싱 실패 - 유효하지 않은 JSON: ' + (parseErr instanceof Error ? parseErr.message : '') + ' 추출된 텍스트: ' + jsonStr.slice(0, 200))
+            }
             if (!pipeline.nodes) throw new Error('nodes 없음')
             if (!pipeline.id) pipeline.id = 'generated'
             if (!pipeline.edges) pipeline.edges = []
@@ -343,6 +552,131 @@ ${description}`
             res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Unknown error' }))
           }
         })
+      })
+
+      // Cost data API endpoint
+      server.middlewares.use('/api/cost-data', (req: IncomingMessage, res: ServerResponse) => {
+        if (req.method !== 'GET') {
+          res.writeHead(405)
+          res.end()
+          return
+        }
+
+        const url = new URL(req.url || '', 'http://localhost')
+        const period = url.searchParams.get('period') || 'all'
+
+        const tokenLogPath = join(homedir(), '.omc', 'state', 'token-tracking.jsonl')
+
+        try {
+          if (!existsSync(tokenLogPath)) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ totalCost: 0, totalCalls: 0, sessions: 0, avgPerSession: 0, lastHourCost: 0, todayCost: 0, byModel: [], byAgent: [], byDay: [], byHour: [] }))
+            return
+          }
+
+          const content = readFileSync(tokenLogPath, 'utf-8')
+          const lines = content.trim().split('\n').filter((l: string) => l.length > 0)
+
+          const now = new Date()
+          const cutoffs: Record<string, Date> = {
+            today: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
+            week: new Date(now.getTime() - 7 * 86400000),
+            month: new Date(now.getTime() - 30 * 86400000),
+          }
+          const cutoff = cutoffs[period] || null
+          const oneHourAgo = new Date(now.getTime() - 3600000)
+
+          const PRICING: Record<string, { input: number; output: number }> = {
+            haiku: { input: 0.80, output: 4.00 },
+            sonnet: { input: 3.00, output: 15.00 },
+            opus: { input: 15.00, output: 75.00 },
+          }
+
+          function getTier(model: string): string {
+            const m = model.toLowerCase()
+            if (m.includes('haiku')) return 'haiku'
+            if (m.includes('opus')) return 'opus'
+            return 'sonnet'
+          }
+
+          function calcCost(r: any): number {
+            const p = PRICING[getTier(r.modelName || '')]
+            return (r.inputTokens || 0) / 1e6 * p.input
+              + (r.outputTokens || 0) / 1e6 * p.output
+              + (r.cacheCreationTokens || 0) / 1e6 * p.input * 1.25
+              + (r.cacheReadTokens || 0) / 1e6 * p.input * 0.10
+          }
+
+          let totalCost = 0, totalCalls = 0, lastHourCost = 0, todayCost = 0
+          const sessions = new Set<string>()
+          const modelMap = new Map<string, { cost: number; count: number }>()
+          const agentMap = new Map<string, { cost: number; count: number }>()
+          const dayMap = new Map<string, { cost: number; count: number }>()
+          const hourMap = new Map<number, { cost: number; count: number }>()
+
+          for (const line of lines) {
+            let r: any
+            try { r = JSON.parse(line) } catch { continue }
+
+            const ts = new Date(r.timestamp)
+            if (cutoff && ts < cutoff) continue
+
+            const cost = calcCost(r)
+            totalCost += cost
+            totalCalls++
+            sessions.add(r.sessionId || '')
+
+            // Model
+            const model = r.modelName || 'unknown'
+            const mc = modelMap.get(model) || { cost: 0, count: 0 }
+            mc.cost += cost; mc.count++
+            modelMap.set(model, mc)
+
+            // Agent
+            const agent = r.agentName || '(main session)'
+            const ac = agentMap.get(agent) || { cost: 0, count: 0 }
+            ac.cost += cost; ac.count++
+            agentMap.set(agent, ac)
+
+            // Day
+            const day = r.timestamp?.split('T')[0] || ''
+            const dc = dayMap.get(day) || { cost: 0, count: 0 }
+            dc.cost += cost; dc.count++
+            dayMap.set(day, dc)
+
+            // Hour
+            const hour = ts.getHours()
+            const hc = hourMap.get(hour) || { cost: 0, count: 0 }
+            hc.cost += cost; hc.count++
+            hourMap.set(hour, hc)
+
+            // Last hour / today
+            if (ts >= oneHourAgo) lastHourCost += cost
+            const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+            if (ts >= todayStart) todayCost += cost
+          }
+
+          const sessCount = sessions.size || 1
+
+          const result = {
+            totalCost: +totalCost.toFixed(4),
+            totalCalls,
+            sessions: sessions.size,
+            avgPerSession: +(totalCost / sessCount).toFixed(4),
+            lastHourCost: +lastHourCost.toFixed(4),
+            todayCost: +todayCost.toFixed(4),
+            byModel: [...modelMap.entries()].map(([name, d]) => ({ name, cost: +d.cost.toFixed(4), count: d.count, pct: +(d.cost / totalCost * 100).toFixed(1) })).sort((a, b) => b.cost - a.cost),
+            byAgent: [...agentMap.entries()].map(([name, d]) => ({ name, cost: +d.cost.toFixed(4), count: d.count, pct: +(d.cost / totalCost * 100).toFixed(1) })).sort((a, b) => b.cost - a.cost),
+            byDay: [...dayMap.entries()].map(([date, d]) => ({ date, cost: +d.cost.toFixed(4), count: d.count })).sort((a, b) => b.date.localeCompare(a.date)),
+            byHour: Array.from({ length: 24 }, (_, h) => { const d = hourMap.get(h) || { cost: 0, count: 0 }; return { hour: h, cost: +d.cost.toFixed(4), count: d.count } }),
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(result))
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Unknown error' }))
+        }
       })
     },
   }

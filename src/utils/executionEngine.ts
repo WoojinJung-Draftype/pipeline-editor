@@ -149,3 +149,155 @@ export async function simulateExecution(
   onUpdate({ ...state });
   return state;
 }
+
+// --- Step-by-step execution support ---
+
+export interface StepController {
+  pause: () => void;
+  resume: () => void;
+  waitIfPaused: () => Promise<void>;
+  isPaused: () => boolean;
+  isStopped: () => boolean;
+  stop: () => void;
+}
+
+export function createStepController(): StepController {
+  let paused = false;
+  let stopped = false;
+  let resolver: (() => void) | null = null;
+
+  return {
+    pause: () => {
+      paused = true;
+    },
+    resume: () => {
+      paused = false;
+      if (resolver) {
+        resolver();
+        resolver = null;
+      }
+    },
+    waitIfPaused: () => {
+      if (stopped) return Promise.reject(new Error('stopped'));
+      if (!paused) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        resolver = resolve;
+      });
+    },
+    isPaused: () => paused,
+    isStopped: () => stopped,
+    stop: () => {
+      stopped = true;
+      paused = false;
+      if (resolver) {
+        resolver();
+        resolver = null;
+      }
+    },
+  };
+}
+
+export interface StepByStepCallbacks {
+  onStepComplete: (stepIndex: number, outputs: string[]) => void;
+  shouldAutoSkip: (stepIndex: number) => boolean;
+  getFeedback: (stepIndex: number) => string | undefined;
+  getModifiedPrompts: () => Record<string, string>;
+}
+
+export async function simulateStepByStep(
+  steps: PipelineStep[],
+  onUpdate: (state: ExecutionState) => void,
+  controller: StepController,
+  callbacks: StepByStepCallbacks,
+  signal?: AbortSignal
+): Promise<ExecutionState> {
+  const state = createInitialState(steps);
+  state.isRunning = true;
+  state.startedAt = Date.now();
+  onUpdate({ ...state });
+
+  const MODEL_DELAYS: Record<string, [number, number]> = {
+    haiku: [800, 1500],
+    sonnet: [1500, 3000],
+    opus: [2500, 5000],
+  };
+
+  const randomDelay = (model: string): number => {
+    const [min, max] = MODEL_DELAYS[model] || [1000, 2000];
+    return min + Math.random() * (max - min);
+  };
+
+  for (let i = 0; i < state.steps.length; i++) {
+    if (signal?.aborted || controller.isStopped()) {
+      state.isRunning = false;
+      return state;
+    }
+
+    state.currentStep = i + 1;
+    state.steps[i].status = 'running';
+
+    const agentPromises = state.steps[i].agents.map(async (agent, j) => {
+      state.steps[i].agents[j].status = 'running';
+      state.steps[i].agents[j].startedAt = Date.now();
+      onUpdate({ ...state });
+
+      const delay = randomDelay(agent.model);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, delay);
+        signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); });
+      });
+
+      if (!signal?.aborted && !controller.isStopped()) {
+        state.steps[i].agents[j].status = 'completed';
+        state.steps[i].agents[j].completedAt = Date.now();
+        state.steps[i].agents[j].duration = Date.now() - (state.steps[i].agents[j].startedAt ?? Date.now());
+        state.steps[i].agents[j].output = getSimulatedOutput(agent.type, agent.prompt);
+        onUpdate({ ...state });
+      }
+    });
+
+    await Promise.all(agentPromises);
+
+    if (signal?.aborted || controller.isStopped()) {
+      state.isRunning = false;
+      return state;
+    }
+
+    state.steps[i].status = 'completed';
+    onUpdate({ ...state });
+
+    // --- Step-by-step checkpoint ---
+    const outputs = state.steps[i].agents
+      .map((a) => a.output)
+      .filter((o): o is string => !!o);
+
+    callbacks.onStepComplete(i, outputs);
+
+    // Check if we should auto-skip (breakpoint skip) or pause
+    if (i < state.steps.length - 1) {
+      const autoSkip = callbacks.shouldAutoSkip(i);
+      if (!autoSkip) {
+        controller.pause();
+        onUpdate({ ...state });
+
+        try {
+          await controller.waitIfPaused();
+        } catch {
+          // stopped
+          state.isRunning = false;
+          return state;
+        }
+
+        if (controller.isStopped()) {
+          state.isRunning = false;
+          return state;
+        }
+      }
+    }
+  }
+
+  state.isRunning = false;
+  state.completedAt = Date.now();
+  onUpdate({ ...state });
+  return state;
+}

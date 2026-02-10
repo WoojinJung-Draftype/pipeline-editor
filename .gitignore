@@ -25,3 +25,6 @@ dist-ssr
 
 # Auto-generated pipeline
 public/generated-pipeline.json
+
+# OMC internal state
+.omc/

@@ -1,6 +1,6 @@
 import type { Node, Edge } from '@xyflow/react';
 
-export type ModelTier = 'haiku' | 'sonnet' | 'opus';
+export type ModelTier = 'haiku' | 'sonnet' | 'opus' | 'gpt-4o-mini' | 'gpt-4o' | 'gpt-4.1-nano' | 'gpt-4.1-mini' | 'gpt-4.1';
 
 export type AgentCategory =
   | 'execution'
@@ -44,6 +44,7 @@ export interface PipelineStep {
   step: number;
   parallel: boolean;
   agents: {
+    nodeId?: string;
     type: string;
     model: ModelTier;
     prompt: string;
@@ -71,4 +72,38 @@ export interface SavedPipeline {
   timestamp: number;
   nodes: Node[];
   edges: Edge[];
+}
+
+export interface ExecutionHistory {
+  id: string;
+  pipelineId: string;
+  pipelineName: string;
+  timestamp: number;
+  status: 'completed' | 'error' | 'cancelled';
+  exitCode?: number;
+  prompt?: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  pipelineId: string;
+  pipelineName: string;
+  status: 'idle' | 'generating' | 'running' | 'paused' | 'completed' | 'error';
+  progress: string;
+  memo: string;
+  history: ExecutionHistory[];
+  canvasNodes?: any[];
+  canvasEdges?: any[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type StepByStepStatus = 'idle' | 'running' | 'paused' | 'completed' | 'stopped';
+
+export interface StepFeedback {
+  stepIndex: number;
+  text: string;
+  timestamp: number;
 }

@@ -64,10 +64,19 @@ export const AGENT_DEFINITIONS: AgentDefinition[] = [
   { id: 'scientist-high', label: 'Scientist (High)', category: 'data', defaultModel: 'opus', availableModels: ['opus'], color: CATEGORY_COLORS.data, description: '복잡한 가설 검증, 머신러닝 모델 분석, 대규모 연구 설계를 수행하는 고급 데이터 과학자' },
 ];
 
-export const MODEL_BADGES: Record<string, { label: string; bg: string; text: string }> = {
-  haiku: { label: 'Haiku', bg: '#dcfce7', text: '#166534' },
-  sonnet: { label: 'Sonnet', bg: '#dbeafe', text: '#1e40af' },
-  opus: { label: 'Opus', bg: '#f3e8ff', text: '#6b21a8' },
+export type ModelProvider = 'claude' | 'gpt';
+
+export const MODEL_BADGES: Record<string, { label: string; bg: string; text: string; provider: ModelProvider }> = {
+  // Claude models
+  haiku: { label: 'Haiku', bg: '#dcfce7', text: '#166534', provider: 'claude' },
+  sonnet: { label: 'Sonnet', bg: '#dbeafe', text: '#1e40af', provider: 'claude' },
+  opus: { label: 'Opus', bg: '#f3e8ff', text: '#6b21a8', provider: 'claude' },
+  // GPT models
+  'gpt-4o-mini': { label: '4o mini', bg: '#d1fae5', text: '#065f46', provider: 'gpt' },
+  'gpt-4o': { label: '4o', bg: '#e0f2fe', text: '#0c4a6e', provider: 'gpt' },
+  'gpt-4.1-nano': { label: '4.1 nano', bg: '#d1fae5', text: '#065f46', provider: 'gpt' },
+  'gpt-4.1-mini': { label: '4.1 mini', bg: '#e0f2fe', text: '#0c4a6e', provider: 'gpt' },
+  'gpt-4.1': { label: '4.1', bg: '#ede9fe', text: '#5b21b6', provider: 'gpt' },
 };
 
 export const CATEGORY_LABELS: Record<string, string> = {

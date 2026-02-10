@@ -13,9 +13,33 @@ import {
 import { AGENT_DEFINITIONS } from '../constants/agents';
 import type { AgentNodeData, PresetPipeline } from '../types';
 
+const CANVAS_STORAGE_KEY = 'pipeline-editor-canvas';
+
 let nodeIdCounter = 0;
 
 const getNextId = () => `node_${++nodeIdCounter}`;
+
+function restoreCanvas(): { nodes: Node[]; edges: Edge[] } | null {
+  try {
+    const raw = localStorage.getItem(CANVAS_STORAGE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (data.nodes && Array.isArray(data.nodes)) {
+      // Restore nodeIdCounter to avoid ID collisions
+      const maxId = data.nodes.reduce((max: number, n: Node) => {
+        const match = n.id.match(/^node_(\d+)$/);
+        return match ? Math.max(max, parseInt(match[1], 10)) : max;
+      }, 0);
+      nodeIdCounter = maxId;
+      return { nodes: data.nodes, edges: data.edges || [] };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const restored = restoreCanvas();
 
 interface FlowState {
   nodes: Node[];
@@ -32,6 +56,7 @@ interface FlowState {
   setSelectedNode: (id: string | null) => void;
   updateEdgeLabel: (edgeId: string, label: string) => void;
   setSelectedEdge: (id: string | null) => void;
+  toggleEdgeBreakpoint: (edgeId: string) => void;
   loadPreset: (preset: PresetPipeline) => void;
   clear: () => void;
   setNodes: (nodes: Node[]) => void;
@@ -39,8 +64,8 @@ interface FlowState {
 }
 
 const useFlowStore = create<FlowState>((set, get) => ({
-  nodes: [],
-  edges: [],
+  nodes: restored?.nodes ?? [],
+  edges: restored?.edges ?? [],
   selectedNodeId: null,
   selectedEdgeId: null,
 
@@ -64,7 +89,7 @@ const useFlowStore = create<FlowState>((set, get) => ({
       labelBgPadding: [4, 2] as [number, number],
       markerEnd: { type: MarkerType.ArrowClosed, color: '#64748b' },
       style: { stroke: '#64748b', strokeWidth: 2 },
-      data: { contextLabel: '' },
+      data: { contextLabel: '', skipBreakpoint: false },
     };
     set({ edges: addEdge(edge, get().edges) });
   },
@@ -125,6 +150,23 @@ const useFlowStore = create<FlowState>((set, get) => ({
     set({ selectedEdgeId: id, selectedNodeId: id ? null : get().selectedNodeId });
   },
 
+  toggleEdgeBreakpoint: (edgeId) => {
+    set({
+      edges: get().edges.map((edge) => {
+        if (edge.id !== edgeId) return edge;
+        const currentSkip = (edge.data as { skipBreakpoint?: boolean })?.skipBreakpoint ?? false;
+        const newSkip = !currentSkip;
+        return {
+          ...edge,
+          style: newSkip
+            ? { stroke: '#22c55e', strokeWidth: 2, strokeDasharray: '6 3' }
+            : { stroke: '#64748b', strokeWidth: 2 },
+          data: { ...edge.data, skipBreakpoint: newSkip },
+        };
+      }),
+    });
+  },
+
   loadPreset: (preset) => {
     nodeIdCounter = 0;
     const COLS = 2;
@@ -173,11 +215,28 @@ const useFlowStore = create<FlowState>((set, get) => ({
 
   clear: () => {
     nodeIdCounter = 0;
+    localStorage.removeItem(CANVAS_STORAGE_KEY);
     set({ nodes: [], edges: [], selectedNodeId: null, selectedEdgeId: null });
   },
 
   setNodes: (nodes) => set({ nodes }),
   setEdges: (edges) => set({ edges }),
 }));
+
+// Auto-save canvas to localStorage (debounced)
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+useFlowStore.subscribe((state) => {
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      localStorage.setItem(
+        CANVAS_STORAGE_KEY,
+        JSON.stringify({ nodes: state.nodes, edges: state.edges })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, 500);
+});
 
 export default useFlowStore;

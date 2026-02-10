@@ -1,8 +1,9 @@
 import { useCallback } from 'react';
 import type { Node, Edge } from '@xyflow/react';
-import type { SavedPipeline } from '../types';
+import type { SavedPipeline, Project } from '../types';
 
 const STORAGE_KEY = 'pipeline-editor-saved';
+const PROJECTS_KEY = 'pipeline-editor-projects';
 
 export function useLocalStorage() {
   const getSavedPipelines = useCallback((): SavedPipeline[] => {
@@ -39,5 +40,39 @@ export function useLocalStorage() {
     [getSavedPipelines]
   );
 
-  return { getSavedPipelines, savePipeline, deletePipeline };
+  const getProjects = useCallback((): Project[] => {
+    try {
+      const raw = localStorage.getItem(PROJECTS_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const saveProject = useCallback((project: Project) => {
+    const projects = getProjects();
+    const idx = projects.findIndex(p => p.id === project.id);
+    if (idx >= 0) {
+      projects[idx] = { ...project, updatedAt: Date.now() };
+    } else {
+      projects.push(project);
+    }
+    localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
+  }, [getProjects]);
+
+  const deleteProject = useCallback((id: string) => {
+    const projects = getProjects().filter(p => p.id !== id);
+    localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
+  }, [getProjects]);
+
+  const updateProject = useCallback((id: string, updates: Partial<Project>) => {
+    const projects = getProjects();
+    const idx = projects.findIndex(p => p.id === id);
+    if (idx >= 0) {
+      projects[idx] = { ...projects[idx], ...updates, updatedAt: Date.now() };
+      localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
+    }
+  }, [getProjects]);
+
+  return { getSavedPipelines, savePipeline, deletePipeline, getProjects, saveProject, deleteProject, updateProject };
 }

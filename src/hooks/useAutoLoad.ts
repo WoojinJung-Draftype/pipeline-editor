@@ -1,5 +1,6 @@
 import { useEffect, useCallback, useRef } from 'react';
 import useFlowStore from '../store/useFlowStore';
+import { useLocalStorage } from './useLocalStorage';
 import type { PresetPipeline } from '../types';
 
 const GENERATED_URL = '/generated-pipeline.json';
@@ -8,6 +9,21 @@ const POLL_INTERVAL = 2000; // 2초마다 체크
 export default function useAutoLoad() {
   const loadPreset = useFlowStore((s) => s.loadPreset);
   const lastLoaded = useRef<string | null>(null);
+  const { getProjects, updateProject } = useLocalStorage();
+
+  // Reset stale 'generating' status on page load.
+  // Note: 'running' projects are NOT reset here — the terminal panel
+  // will attempt to reconnect to the server-side PTY session first,
+  // and only set to 'idle' if reconnection fails.
+  useEffect(() => {
+    const projects = getProjects();
+    projects.forEach(p => {
+      if (p.status === 'generating') {
+        updateProject(p.id, { status: 'idle' });
+      }
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const checkForPipeline = useCallback(async () => {
     try {
